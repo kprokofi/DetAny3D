@@ -169,8 +169,8 @@ class InteractionBlock(nn.Module):
         target_size = 56
         _, C, H, W = dino_feat.shape
         scale = target_size / max(H, W)
-        new_H = int(round(H * scale))
-        new_W = int(round(W * scale))
+        new_H = int(torch.round(torch.tensor(H) * scale))
+        new_W = int(torch.round(torch.tensor(W) * scale))
         dino_resized = F.interpolate(dino_feat, size=(new_H, new_W), mode='bilinear', align_corners=False)
 
         # Step 3: padding 成正方形 56x56

@@ -268,6 +268,22 @@ def vis_prompt_func(cfg, images, point_coords, K, gt_K, image_h, image_w, pred_m
         color = adjusted_colors[i]
         color = [min(255, c*255) for c in color]
         
+        # Ensure color is properly formatted for OpenCV
+        if isinstance(color, (list, tuple, np.ndarray)):
+            # Convert to tuple of integers
+            if isinstance(color, np.ndarray):
+                color = color.tolist()
+            color = tuple(int(c) for c in color)
+        elif isinstance(color, torch.Tensor):
+            # Convert tensor to tuple of integers
+            color = tuple(int(c) for c in color.detach().cpu().numpy())
+        else:
+            # Fallback to default color
+            color = (0, 255, 0)
+        
+        # Ensure color values are in valid range [0, 255]
+        color = tuple(max(0, min(255, c)) for c in color)
+        
         # If IoU scores are provided, get the best IoU for the current object
         if pred_box_ious is not None:
             best_j = torch.argmax(pred_box_ious[i])  # Get the index of the best IoU box
@@ -279,7 +295,19 @@ def vis_prompt_func(cfg, images, point_coords, K, gt_K, image_h, image_w, pred_m
 
         # Draw the 2D bounding box (predicted)
         draw_bbox_2d(todo, vertices_2d, color=color)
-        cv2.circle(todo, fore_plane_center_2d[0].astype(int), 2, color , 2)
+        
+        # Draw center point with proper color format
+        try:
+            center_point = tuple(int(coord) for coord in fore_plane_center_2d[0])
+            cv2.circle(todo, center_point, 2, color, 2)
+        except Exception as e:
+            print(f"Error drawing center point: {e}")
+            print(f"fore_plane_center_2d: {fore_plane_center_2d}")
+            print(f"center_point: {fore_plane_center_2d[0] if len(fore_plane_center_2d) > 0 else 'empty'}")
+            print(f"color: {color}, type: {type(color)}")
+            # Fallback: draw at a default location if center calculation fails
+            cv2.circle(todo, (50, 50), 2, color, 2)
+            
     # Save the image with bounding boxes and IoU annotations
     cv2.imwrite(f'{cfg.exp_dir}/{dataset_name}_vis_pic_{iter}_3D.png', todo)
 
@@ -425,3 +453,131 @@ def decode_bboxes_virtual_to_real(ret_dict, cfg, K_gt, K_pred):
 
     return decoded_bboxes_pred_2d, decoded_bboxes_pred_3d
 
+def transform_2d_bbox_to_original(bbox_2d, original_size, sam_trans, before_pad_size, cfg):
+    """
+    Transform 2D bounding box coordinates from processed image space back to original image space.
+    
+    Args:
+        bbox_2d: 2D bounding box in processed space (format: cxcywh)
+        original_size: Original image size (height, width)
+        sam_trans: SAM transform object
+        before_pad_size: Size before padding
+        cfg: Configuration object
+    
+    Returns:
+        bbox_2d_original: 2D bbox in original image coordinate system
+    """
+    # Step 1: Scale from padded space to before padding space
+    bbox_2d_unpadded = bbox_2d * cfg.model.pad
+    
+    # Step 2: Reverse center crop transform
+    sam_scale = sam_trans.target_length / max(original_size)
+    original_after_sam = (int(original_size[0] * sam_scale), int(original_size[1] * sam_scale))
+    crop_h, crop_w = before_pad_size
+    
+    # Calculate crop offsets
+    crop_offset_h = (original_after_sam[0] - crop_h) // 2
+    crop_offset_w = (original_after_sam[1] - crop_w) // 2
+    
+    # Convert from cxcywh to xyxy for easier transformation
+    if bbox_2d_unpadded.dim() > 1:
+        x_center, y_center, width, height = bbox_2d_unpadded.unbind(-1)
+    else:
+        x_center, y_center, width, height = bbox_2d_unpadded
+    
+    x1 = x_center - width / 2
+    y1 = y_center - height / 2
+    x2 = x_center + width / 2
+    y2 = y_center + height / 2
+    
+    # Add crop offsets
+    x1 += crop_offset_w
+    y1 += crop_offset_h
+    x2 += crop_offset_w
+    y2 += crop_offset_h
+    
+    # Step 3: Reverse SAM's resize transform
+    x1 /= sam_scale
+    y1 /= sam_scale
+    x2 /= sam_scale
+    y2 /= sam_scale
+    
+    # Convert back to cxcywh
+    x_center_orig = (x1 + x2) / 2
+    y_center_orig = (y1 + y2) / 2
+    width_orig = x2 - x1
+    height_orig = y2 - y1
+    
+    if bbox_2d_unpadded.dim() > 1:
+        bbox_2d_original = torch.stack([x_center_orig, y_center_orig, width_orig, height_orig], dim=-1)
+    else:
+        bbox_2d_original = torch.tensor([x_center_orig, y_center_orig, width_orig, height_orig])
+    
+    return bbox_2d_original
+
+def decode_bboxes_virtual_to_real_fixed(ret_dict, cfg, K_gt, K_pred, original_size, sam_trans, before_pad_size):
+    """
+    Decode 2D and 3D bounding boxes with proper coordinate transformation.
+    """
+    # Transform 2D bounding boxes to original image space
+    bboxes_pred_2d_processed = ret_dict['pred_bbox_2d']
+    decoded_bboxes_pred_2d = transform_2d_bbox_to_original(
+        bboxes_pred_2d_processed, original_size, sam_trans, before_pad_size, cfg
+    )
+
+    # Decode 3D rotation (alpha angle)
+    pred_alpha_cls = torch.argmax(ret_dict['pred_bbox_3d_alpha_cls'], dim=-1)
+    pred_alpha_res = ret_dict['pred_bbox_3d_alpha_res'][np.arange(pred_alpha_cls.shape[0]), pred_alpha_cls]
+    
+    pred_alpha = class2angle(pred_alpha_cls, pred_alpha_res)
+
+    # Compute predicted yaw using the original-space K_pred
+    bboxes_pred_2d_center_x = decoded_bboxes_pred_2d[..., 0]
+    bboxes_pred_2d_center_y = decoded_bboxes_pred_2d[..., 1]
+    
+    # Now both K matrices are in original image space, so the angle computation is correct
+    pred_ry = torch.atan2(
+        bboxes_pred_2d_center_x - K_pred[..., 0, 2], K_pred[..., 0, 0]) + pred_alpha
+    pred_ry = (pred_ry + torch.pi) % (2 * torch.pi) - torch.pi
+    pred_ry = pred_ry.unsqueeze(-1)
+    
+    K_gt = K_gt.to(ret_dict['pred_bbox_3d_depth'].device)
+    
+    # Compute depth scaling factor between predicted and GT cameras
+    depth_scale = torch.sqrt((K_gt[..., 1, 1] * K_gt[..., 0, 0]) / (K_pred[..., 0, 0] * K_pred[..., 0, 0]))
+    real_depth = depth_scale * ret_dict['pred_bbox_3d_depth'].exp()
+    
+    # Transform center coordinates to original image space
+    center_2d_processed = ret_dict['pred_center_2d']
+    center_2d_processed_scaled = center_2d_processed * cfg.model.pad
+    
+    # Apply the same transformations as for bbox
+    sam_scale = sam_trans.target_length / max(original_size)
+    original_after_sam = (int(original_size[0] * sam_scale), int(original_size[1] * sam_scale))
+    crop_h, crop_w = before_pad_size
+    
+    crop_offset_h = (original_after_sam[0] - crop_h) // 2
+    crop_offset_w = (original_after_sam[1] - crop_w) // 2
+    
+    center_2d_uncropped = center_2d_processed_scaled.clone()
+    center_2d_uncropped[..., 0] += crop_offset_w
+    center_2d_uncropped[..., 1] += crop_offset_h
+    
+    center_2d_original = center_2d_uncropped / sam_scale
+    
+    # Use GT camera intrinsics for final 3D projection
+    pred_centers_2d_with_depth = torch.cat([center_2d_original, real_depth], dim=-1)
+    pred_centers_3d = points_img2cam(pred_centers_2d_with_depth, K_gt[0])
+
+    # Decode 3D bounding box dimensions
+    decoded_bboxes_pred_3d = torch.cat([pred_centers_3d, ret_dict['pred_bbox_3d_dims'].exp(), pred_ry], dim=-1)
+
+    print(f"Coordinate transformation debugging:")
+    print(f"  Original size: {original_size}")
+    print(f"  SAM scale: {sam_scale:.4f}")
+    print(f"  Crop offsets: ({crop_offset_h}, {crop_offset_w})")
+    print(f"  Depth scaling factor: {depth_scale.item():.4f}")
+    print(f"  Center 2D (processed): {center_2d_processed[0].cpu().numpy()}")
+    print(f"  Center 2D (original): {center_2d_original[0].cpu().numpy()}")
+
+    return decoded_bboxes_pred_2d, decoded_bboxes_pred_3d

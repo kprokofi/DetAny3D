@@ -266,6 +266,7 @@ class ImageEncoderViT(nn.Module):
         input_dict['image_embeddings'] = x
         input_dict['multi_features'] = fea_for_depth_head
         input_dict['cls_token'] = cls_token_list
+        # depth_predictions = self.depth_head(input_dict)
 
         input_dict.update(self.depth_head(input_dict))
         return input_dict

@@ -337,6 +337,223 @@ class DepthHead(nn.Module):
 
         return logdepth, confidence, latents_16, latents_16_0
 
+# class DepthHead(nn.Module):
+#     def __init__(
+#         self,
+#         hidden_dim: int,
+#         num_heads: int = 8,
+#         expansion: int = 4,
+#         depths: int | list[int] = 4,
+#         camera_dim: int = 256,
+#         dropout: float = 0.0,
+#         kernel_size: int = 7,
+#         layer_scale: float = 1.0,
+#         out_dim: int = 1,
+#         use_norm=False,
+#         num_prompt_blocks=1,
+#         **kwargs,
+#     ) -> None:
+#         super().__init__()
+
+#         self.camera_dim = camera_dim
+#         self.out_dim = out_dim
+#         self.hidden_dim = hidden_dim
+
+#         self.ups = nn.ModuleList([])
+#         self.depth_mlp = nn.ModuleList([])
+#         self.process_features = nn.ModuleList([])
+#         self.project_features = nn.ModuleList([])
+#         self.prompt_camera = nn.ModuleList([])
+#         mult = 2
+#         self.to_latents = nn.Linear(hidden_dim, hidden_dim)
+
+#         for _ in range(4):
+#             self.prompt_camera.append(
+#                 AttentionLayer(
+#                     num_blocks=num_prompt_blocks,
+#                     dim=hidden_dim,
+#                     num_heads=num_heads,
+#                     expansion=expansion,
+#                     dropout=dropout,
+#                     layer_scale=-1.0,
+#                     context_dim=hidden_dim,
+#                     use_bias=False,
+#                 )
+#             )
+
+#         for i, depth in enumerate(depths):
+#             current_dim = min(hidden_dim, mult * hidden_dim // int(2**i))
+#             next_dim = mult * hidden_dim // int(2 ** (i + 1))
+#             output_dim = max(next_dim, out_dim)
+#             self.process_features.append(
+#                 nn.ConvTranspose2d(
+#                     hidden_dim,
+#                     current_dim,
+#                     kernel_size=max(1, 2 * i),
+#                     stride=max(1, 2 * i),
+#                     padding=0,
+#                 )
+#             )
+
+#             self.ups.append(
+#                 ResUpsampleBil(
+#                     current_dim,
+#                     output_dim=output_dim,
+#                     expansion=expansion,
+#                     layer_scale=layer_scale,
+#                     kernel_size=kernel_size,
+#                     num_layers=depth,
+#                     use_norm=use_norm,
+#                 )
+#             )
+
+#             depth_mlp = nn.Identity()
+#             if i == len(depths) - 1:
+#                 depth_mlp = nn.Sequential(
+#                     nn.LayerNorm(next_dim), nn.Linear(next_dim, output_dim)
+#                 )
+
+#             self.depth_mlp.append(depth_mlp)
+
+#         self.confidence_mlp = nn.Sequential(
+#             nn.LayerNorm(next_dim), nn.Linear(next_dim, output_dim)
+#         )
+
+#         self.to_depth_lr = nn.Conv2d(
+#             output_dim,
+#             output_dim // 2,
+#             kernel_size=3,
+#             padding=1,
+#             padding_mode="reflect",
+#         )
+#         self.to_confidence_lr = nn.Conv2d(
+#             output_dim,
+#             output_dim // 2,
+#             kernel_size=3,
+#             padding=1,
+#             padding_mode="reflect",
+#         )
+#         self.to_depth_hr = nn.Sequential(
+#             nn.Conv2d(
+#                 output_dim // 2, 32, kernel_size=3, padding=1, padding_mode="reflect"
+#             ),
+#             nn.LeakyReLU(),
+#             nn.Conv2d(32, 1, kernel_size=1),
+#         )
+#         self.to_confidence_hr = nn.Sequential(
+#             nn.Conv2d(
+#                 output_dim // 2, 32, kernel_size=3, padding=1, padding_mode="reflect"
+#             ),
+#             nn.LeakyReLU(),
+#             nn.Conv2d(32, 1, kernel_size=1),
+#         )
+
+#     def set_original_shapes(self, shapes: tuple[int, int]):
+#         self.original_shapes = shapes
+
+#     def set_shapes(self, shapes: tuple[int, int]):
+#         self.shapes = shapes
+
+#     def embed_rays(self, rays):
+#         rays_embedding = flat_interpolate(
+#             rays, old=self.original_shapes, new=self.shapes, antialias=True
+#         )
+#         rays_embedding = rays_embedding / torch.norm(
+#             rays_embedding, dim=-1, keepdim=True
+#         ).clip(min=1e-4)
+#         x, y, z = rays_embedding[..., 0], rays_embedding[..., 1], rays_embedding[..., 2]
+#         polar = torch.acos(z)
+#         x_clipped = x.abs().clip(min=1e-3) * (2 * (x >= 0).int() - 1)
+#         azimuth = torch.atan2(y, x_clipped)
+#         rays_embedding = torch.stack([polar, azimuth], dim=-1)
+#         rays_embedding = generate_fourier_features(
+#             rays_embedding,
+#             dim=self.hidden_dim,
+#             max_freq=max(self.shapes) // 2,
+#             use_log=True,
+#             cat_orig=False,
+#         )
+#         return rays_embedding
+
+#     def condition(self, feat, rays_embeddings):
+#         conditioned_features = [
+#             prompter(rearrange(feature, "b h w c -> b (h w) c"), rays_embeddings)
+#             for prompter, feature in zip(self.prompt_camera, feat)
+#         ]
+#         return conditioned_features
+
+#     def process(self, features_list, rays_embeddings):
+#         conditioned_features = self.condition(features_list, rays_embeddings)
+#         init_latents = self.to_latents(conditioned_features[0])
+#         init_latents = rearrange(
+#             init_latents, "b (h w) c -> b c h w", h=self.shapes[0], w=self.shapes[1]
+#         ).contiguous()
+#         conditioned_features = [
+#             rearrange(
+#                 x, "b (h w) c -> b c h w", h=self.shapes[0], w=self.shapes[1]
+#             ).contiguous()
+#             for x in conditioned_features
+#         ]
+#         latents = init_latents
+
+#         out_features = []
+#         for i, up in enumerate(self.ups):
+#             latents = latents + self.process_features[i](conditioned_features[i + 1])
+#             latents = up(latents)
+#             out_features.append(latents)
+
+#         return out_features, init_latents
+
+#     def depth_proj(self, out_features):
+#         h_out, w_out = out_features[-1].shape[-2:]
+#         # aggregate output and project to depth
+#         for i, (layer, features) in enumerate(zip(self.depth_mlp, out_features)):
+#             out_depth_features = layer(features.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+#             out_depth_features = F.interpolate(
+#                 out_depth_features,
+#                 size=(h_out, w_out),
+#                 mode="bilinear",
+#                 align_corners=True,
+#             )
+#             if i == len(self.depth_mlp) - 1:
+#                 logdepth = out_depth_features
+
+#         logdepth = self.to_depth_lr(logdepth)
+#         logdepth = F.interpolate(
+#             logdepth, size=self.original_shapes, mode="bilinear", align_corners=True
+#         )
+#         logdepth = self.to_depth_hr(logdepth)
+#         return logdepth
+
+#     def confidence_proj(self, out_features):
+#         highres_features = out_features[-1].permute(0, 2, 3, 1)
+#         confidence = self.confidence_mlp(highres_features).permute(0, 3, 1, 2)
+#         confidence = self.to_confidence_lr(confidence)
+#         confidence = F.interpolate(
+#             confidence, size=self.original_shapes, mode="bilinear", align_corners=True
+#         )
+#         confidence = self.to_confidence_hr(confidence)
+#         return confidence
+
+#     def decode(self, out_features):
+#         logdepth = self.depth_proj(out_features)
+#         confidence = self.confidence_proj(out_features)
+#         return logdepth, confidence
+
+#     def forward(
+#         self,
+#         features: list[torch.Tensor],
+#         rays_hr: torch.Tensor,
+#         pos_embed,
+#         level_embed,
+#     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+#         B = features[0].shape[0]
+
+#         rays_embeddings = self.embed_rays(rays_hr)
+#         features, proj_latents_16 = self.process(features, rays_embeddings)
+#         logdepth, logconf = self.decode(features)
+
+#         return logdepth, logconf, proj_latents_16
 
 class Unidepth_Decoder(nn.Module):
     def __init__(

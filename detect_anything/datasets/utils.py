@@ -231,20 +231,6 @@ def points_img2cam(points, cam2img):
 
     return points3D
 
-def draw_bbox_2d(image, points_2d, color=(0, 255, 0), thickness=2):
-    
-    points_2d = points_2d.astype(int)
-    points_2d = [tuple(point) for point in points_2d]
-    # import ipdb;ipdb.set_trace()
-    for i in range(4):
-        cv2.line(image, points_2d[i], points_2d[(i+1)%4], color, thickness)
-    
-    for i in range(4, 8):
-        cv2.line(image, points_2d[i], points_2d[(i+1)%4+4], color, thickness)
-    
-    for i in range(4):
-        cv2.line(image, points_2d[i], points_2d[i+4], color, thickness)
-
 def compute_3d_bbox_vertices_batch(bboxes, rotation_matrices=None, device='cuda'):
     '''
     Compute 3D bounding box vertices for a batch of boxes using PyTorch.
@@ -711,3 +697,68 @@ def undistort_image(image, cam_name, config):
             return image
     else:
         return image
+
+def draw_bbox_2d(image, points_2d, color=(0, 255, 0), thickness=2):
+    """
+    Draw a 3D bounding box on a 2D image
+    
+    Args:
+        image: OpenCV image array
+        points_2d: Array of 8 2D points representing the projected 3D bounding box vertices
+        color: BGR color tuple for OpenCV
+        thickness: Line thickness
+    """
+    
+    # Convert points to proper format
+    if isinstance(points_2d, torch.Tensor):
+        points_2d = points_2d.detach().cpu().numpy()
+    
+    points_2d = points_2d.astype(int)
+    points_2d = [tuple(point) for point in points_2d]
+    
+    # Ensure color is in the correct format for OpenCV
+    if isinstance(color, (list, tuple, np.ndarray)):
+        # Convert to tuple of integers, handle numpy arrays
+        if isinstance(color, np.ndarray):
+            color = color.tolist()
+        color = tuple(int(c) for c in color)
+    elif isinstance(color, torch.Tensor):
+        # Convert tensor to tuple of integers
+        color = tuple(int(c) for c in color.detach().cpu().numpy())
+    elif isinstance(color, (int, float)):
+        # If single value, make it grayscale
+        color = (int(color), int(color), int(color))
+    else:
+        # Fallback to default color if format is unexpected
+        color = (0, 255, 0)
+    
+    # Ensure color values are in valid range [0, 255]
+    color = tuple(max(0, min(255, c)) for c in color)
+    
+    # Ensure thickness is an integer
+    thickness = int(max(1, thickness))
+    
+    # Validate we have 8 points for a 3D bounding box
+    if len(points_2d) != 8:
+        print(f"Warning: Expected 8 points for 3D bbox, got {len(points_2d)}")
+        return
+    
+    try:
+        # Draw the 12 edges of the 3D bounding box
+        # Bottom face (first 4 points)
+        for i in range(4):
+            cv2.line(image, points_2d[i], points_2d[(i+1)%4], color, thickness)
+        
+        # Top face (last 4 points)  
+        for i in range(4, 8):
+            cv2.line(image, points_2d[i], points_2d[(i+1)%4+4], color, thickness)
+        
+        # Vertical edges connecting bottom and top faces
+        for i in range(4):
+            cv2.line(image, points_2d[i], points_2d[i+4], color, thickness)
+    
+    except Exception as e:
+        print(f"Error drawing bbox: {e}")
+        print(f"Points: {points_2d}")  
+        print(f"Color: {color}")
+        print(f"Thickness: {thickness}")

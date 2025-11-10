@@ -11,8 +11,7 @@ from box import Box
 import random
 
 
-import gradio as gr
-from gradio_image_prompter import ImagePrompter
+# Removed Gradio imports - using command line interface instead
 
 from groundingdino.util.inference import load_model
 from groundingdino.util.inference import predict as dino_predict
@@ -53,7 +52,7 @@ my_sam_model.setup()
 my_sam_model.eval()
 sam_trans = ResizeLongestSide(cfg.model.pad)
 
-dino_model = load_model("GroundingDINO/groundingdino/config/GroundingDINO_SwinB_cfg.py", "GroundingDINO/weights/groundingdino_swinb_cogcoor.pth")
+dino_model = load_model("/home/kprokofi/3d_object_detection/GroundingDINO/groundingdino/config/GroundingDINO_SwinT_OGC.py", "/home/kprokofi/3d_object_detection/GroundingDINO/weights/groundingdino_swint_ogc.pth")
 dino_model.eval()
 BOX_TRESHOLD = 0.37
 TEXT_TRESHOLD = 0.25
@@ -157,7 +156,19 @@ def draw_text(im, text, pos, scale=0.4, color='auto', font=cv2.FONT_HERSHEY_SIMP
         pos[1] = int(np.clip(pos[1] - 2, a_min=0, a_max=im.shape[0]))
 
     cv2.putText(im, text, tuple(pos), font, scale, color, lineType)
-def predict(input_dict, text):
+
+def transform_K(K, sx=1.0, sy=1.0, tx=0.0, ty=0.0):
+    """
+    Apply pixel transform: (u', v') = (sx*u + tx, sy*v + ty).
+    K: 3x3 intrinsics
+    Returns new 3x3 intrinsics.
+    """
+    T = np.array([[sx, 0, tx],
+                  [0, sy, ty],
+                  [0,  0,  1]])
+    return T @ K
+
+def predict(input_dict, text, K_matrix=None):
     with torch.no_grad():
         img, points = input_dict['image'], input_dict['points']
         image_token = generate_image_token(img)
@@ -196,7 +207,7 @@ def predict(input_dict, text):
                 label_list.append("Unknow")
         
         if len(bbox_2d_list) > 0 and len(point_coords_list) > 0:
-            raise gr.Error("Can not hadle bounding box and point at the same time.")
+            raise ValueError("Cannot handle bounding box and point at the same time.")
         
         if len(point_coords_list) == 0:
             mode = 'box'
@@ -207,8 +218,8 @@ def predict(input_dict, text):
 
         image_source_dino, image_dino = convert_image(img)
         if text is not '' and mode == 'point':
-            gr.Warning("Both text and point prompt input, follow the point prompt")
-            
+            print("Warning: Both text and point prompt input, following the point prompt")
+        print("DINO predicting...")
         boxes, logits, phrases = dino_predict(
             model=dino_model,
             image=image_dino,
@@ -217,9 +228,25 @@ def predict(input_dict, text):
             text_threshold=TEXT_TRESHOLD,
             remove_combined=False,
         )
+        print("DINO predicted")
         h, w, _ = image_source_dino.shape
         boxes = boxes * torch.Tensor([w, h, w, h])
         xyxy = box_convert(boxes=boxes, in_fmt="cxcywh", out_fmt="xyxy")
+
+        # --- Save intermediate image with DINO 2D predictions ---
+        dino_img = np.array(image_source_dino).copy()
+        for i, box in enumerate(xyxy):
+            box_np = box.to(torch.int).cpu().numpy()
+            x1, y1, x2, y2 = box_np
+            color = (0, 255, 0)
+            cv2.rectangle(dino_img, (x1, y1), (x2, y2), color, 2)
+            cv2.putText(dino_img, str(phrases[i]), (x1, max(0, y1-10)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+        image_token = generate_image_token(image_source_dino)
+        os.makedirs('./exps/deploy', exist_ok=True)
+        cv2.imwrite(f'./exps/deploy/{image_token}_dino.jpg', cv2.cvtColor(dino_img, cv2.COLOR_RGB2BGR))
+        # -------------------------------------------------------
+
+        # ...existing code...
         for i, box in enumerate(xyxy):
             if mode == 'box':
                 bbox_2d_list.append(box.to(torch.int).cpu().numpy().tolist())
@@ -229,7 +256,8 @@ def predict(input_dict, text):
         
 
         if len(bbox_2d_list) == 0 and len(point_coords_list) == 0:
-            raise gr.Error("No objects found in the image. Please try again with a different prompt.")
+            print("Warning: No objects found in the image. Please try again with a different prompt.")
+            return img  # Return original image if no objects found
             
         raw_img = img.copy()
         original_size = tuple(img.shape[:-1])
@@ -275,24 +303,71 @@ def predict(input_dict, text):
                 "point_coords": points_2d_tensor,
             }
 
-
+        breakpoint()
+        # # Transform K matrix to match image preprocessing
+        # # Step 1: Use provided K matrix or default
+        # if K_matrix is not None:
+        #     K_original = np.array(K_matrix, dtype=np.float32)
+        #     print(f"Using provided K matrix: {K_original}")
+        # else:
+        #     # Default K matrix (fallback)
+        #     K_original = np.array([
+        #         [3808.0, 0.0, 2856.0],
+        #         [0.0, 3808.0, 2142.0],
+        #         [0.0, 0.0, 1.0]
+        #     ])
+        #     print("Using default K matrix")
+        
+        # # Step 2: Apply SAM's resize transform
+        # # sam_trans.apply_image_torch already resized the image, get the scale factor
+        # sam_scale = sam_trans.target_length / max(original_size)
+        # K_after_sam_resize = transform_K(K_original, sx=sam_scale, sy=sam_scale)
+        
+        # # Step 3: Apply center crop transform
+        # # crop_hw crops to make dimensions divisible by 14 and centers the crop
+        # original_after_sam = (int(original_size[0] * sam_scale), int(original_size[1] * sam_scale))
+        # crop_h, crop_w = before_pad_size
+        
+        # # Calculate crop offsets (center crop)
+        # crop_offset_h = (original_after_sam[0] - crop_h) // 2
+        # crop_offset_w = (original_after_sam[1] - crop_w) // 2
+        
+        # K_after_crop = transform_K(K_after_sam_resize, tx=-crop_offset_w, ty=-crop_offset_h)
+        
+        # # Step 4: Apply padding transform (padding doesn't change K, just shifts context)
+        # # The model expects K relative to the padded image, but since we pad with zeros,
+        # # the principal point doesn't need adjustment for the valid image region
+        
+        # K_gt = torch.tensor(K_after_crop, dtype=torch.float32).unsqueeze(0).to('cuda:0')
+        
+        # print(f"K matrix preprocessing:")
+        # print(f"  Original size: {original_size}")
+        # print(f"  SAM scale: {sam_scale:.4f}")
+        # print(f"  After SAM resize: {original_after_sam}")
+        # print(f"  After crop: {before_pad_size}")
+        # print(f"  Crop offsets: ({crop_offset_h}, {crop_offset_w})")
+        # print(f"  Final K_gt: {K_gt.squeeze().cpu().numpy()}")
+        
+        print("DetAny3D predicting...")
+        # input_dict['gt_intrinsic'] = K_gt
         ret_dict = my_sam_model(input_dict)
-
-        K = ret_dict['pred_K']
-        decoded_bboxes_pred_2d, decoded_bboxes_pred_3d = decode_bboxes(ret_dict, cfg, K)
+        print("DetAny3D predicted")
+        K_gt = ret_dict['pred_K']
+        # decoded_bboxes_pred_2d, decoded_bboxes_pred_3d = decode_bboxes_virtual_to_real(ret_dict, cfg, K_gt, ret_dict['pred_K'])
+        decoded_bboxes_pred_2d, decoded_bboxes_pred_3d = decode_bboxes(ret_dict, cfg, K_gt)
         rot_mat = rotation_6d_to_matrix(ret_dict['pred_pose_6d'])
         pred_box_ious = ret_dict.get('pred_box_ious', None)
 
         origin_img = torch.Tensor([58.395, 57.12, 57.375]).view(-1, 1, 1) * img_for_sam[0, :, :image_h, :image_w].squeeze(0).detach().cpu() + torch.Tensor([123.675, 116.28, 103.53]).view(-1, 1, 1)
         todo = cv2.cvtColor(origin_img.permute(1, 2, 0).numpy(), cv2.COLOR_RGB2BGR)
-        K = K.detach().cpu().numpy()
-        
+        K_gt = K_gt.detach().cpu().numpy()
+        print("Saving result...")
         for i in range(len(decoded_bboxes_pred_2d)):
             x, y, z, w, h, l, yaw = decoded_bboxes_pred_3d[i].detach().cpu().numpy()
             rot_mat_i = rot_mat[i].detach().cpu().numpy()
             vertices_3d, fore_plane_center_3d = compute_3d_bbox_vertices(x, y, z, w, h, l, yaw, rot_mat_i)
-            vertices_2d = project_to_image(vertices_3d, K.squeeze(0))
-            fore_plane_center_2d = project_to_image(fore_plane_center_3d, K.squeeze(0))
+            vertices_2d = project_to_image(vertices_3d, K_gt.squeeze(0))
+            fore_plane_center_2d = project_to_image(fore_plane_center_3d, K_gt.squeeze(0))
             color = adjusted_colors[i]
 
             color = [min(255, c*255) for c in color]
@@ -313,14 +388,116 @@ def predict(input_dict, text):
     return rgb_image
 
 
-iface = gr.Interface(
-    predict,
-    [ImagePrompter(show_label=False),
-    gr.Textbox(label="Please enter the prompt, e.g. a person, seperate different prompt with ' . '")],
-    outputs=[
-        gr.Image(),  # 图像输出
-    ]
-)
+def predict_from_file(image_path, text_prompt, K_matrix=None):
+    """Predict from image file path and text prompt"""
+    try:
+        # Load image
+        if not os.path.exists(image_path):
+            print(f"Error: Image file not found: {image_path}")
+            return None
+            
+        img = Image.open(image_path)
+        if img.mode != 'RGB':
+            img = img.convert('RGB')
+        img = np.array(img)
+        
+        print(f"Loaded image: {image_path}")
+        print(f"Image shape: {img.shape}")
+        print(f"Text prompt: '{text_prompt}'")
+        if K_matrix is not None:
+            print(f"K matrix provided: {K_matrix}")
+        
+        # Create input dict with empty points (text-only mode)
+        input_dict = {'image': img, 'points': []}
+        
+        # Run prediction
+        result = predict(input_dict, text_prompt, K_matrix)
+        
+        return result
+        
+    except Exception as e:
+        print(f"Error processing image {image_path}: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
 
-# 启动 Gradio 应用
-iface.launch(share=True, server_port=7861)
+def main():
+    """Main function for command-line usage"""
+    import argparse
+    
+    parser = argparse.ArgumentParser(description='DetAny3D - 3D Object Detection from Image')
+    parser.add_argument('--image', '-i', type=str, required=True, 
+                       help='Path to input image file')
+    parser.add_argument('--prompt', '-p', type=str, required=True,
+                       help='Text prompt for object detection (e.g. "a person . a car")')
+    parser.add_argument('--output', '-o', type=str, default=None,
+                       help='Output directory (default: ./exps/deploy/)')
+    parser.add_argument('--K-matrix', '-k', type=str, default=None,
+                       help='Camera intrinsic matrix as JSON string, e.g. "[[525,0,320],[0,525,240],[0,0,1]]"')
+    parser.add_argument('--interactive', action='store_true',
+                       help='Interactive mode - prompt for text input')
+    
+    args = parser.parse_args()
+    
+    # Parse K matrix if provided
+    K_matrix = None
+    if args.K_matrix:
+        try:
+            K_matrix = json.loads(args.K_matrix)
+            print(f"Parsed K matrix: {K_matrix}")
+        except json.JSONDecodeError:
+            print(f"Error: Invalid K matrix format. Expected JSON array, got: {args.K_matrix}")
+            return
+    
+    # Create output directory
+    if args.output:
+        os.makedirs(args.output, exist_ok=True)
+    else:
+        os.makedirs('./exps/deploy', exist_ok=True)
+    
+    if args.interactive:
+        # Interactive mode
+        print("=== DetAny3D Interactive Mode ===")
+        print(f"Image: {args.image}")
+        print("Enter text prompts (separate multiple objects with ' . ')")
+        print("Type 'quit' to exit")
+        print()
+        
+        while True:
+            try:
+                text_prompt = input("Enter prompt: ").strip()
+                if text_prompt.lower() in ['quit', 'exit', 'q']:
+                    break
+                if not text_prompt:
+                    print("Please enter a valid prompt")
+                    continue
+                    
+                print(f"Processing with prompt: '{text_prompt}'")
+                result = predict_from_file(args.image, text_prompt, K_matrix)
+                
+                if result is not None:
+                    print("✓ Prediction completed successfully!")
+                    print(f"Results saved to: ./exps/deploy/")
+                else:
+                    print("✗ Prediction failed")
+                    
+                print("-" * 50)
+                
+            except KeyboardInterrupt:
+                print("\nExiting...")
+                break
+            except Exception as e:
+                print(f"Error: {e}")
+    else:
+        # Single prediction mode
+        print("=== DetAny3D Single Prediction ===")
+        result = predict_from_file(args.image, args.prompt, K_matrix)
+        
+        if result is not None:
+            print("✓ Prediction completed successfully!")
+            print(f"Results saved to: ./exps/deploy/")
+        else:
+            print("✗ Prediction failed")
+
+if __name__ == "__main__":
+    main()

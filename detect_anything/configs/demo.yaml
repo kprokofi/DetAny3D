@@ -1,4 +1,4 @@
-resume: ./checkpoints/detany3d_ckpts/other_exp_ckpt.pth
+resume: /home/kprokofi/3d_object_detection/DetAny3D/checkpoints/detany3d_ckpts/other_exp_ckpt.pth
 
 output_rotation_matrix: True
 contain_edge_obj: False
@@ -10,11 +10,11 @@ inference_with_prompt: True
 max_depth: 100
 
 dino_dim: 1024
-dino_path: "./checkpoints/dino_ckpts/dinov2_vitl14_pretrain.pth"
+dino_path: "/home/kprokofi/3d_object_detection/DetAny3D/checkpoints/dino_ckpts/dinov2_vitl14_pretrain.pth"
 
 model:
   type: 'vit_h'
-  checkpoint: './checkpoints/sam_ckpts/sam_vit_h_4b8939.pth'
+  checkpoint: '/home/kprokofi/3d_object_detection/DetAny3D/checkpoints/sam_ckpts/sam_vit_h_4b8939.pth'
   pad: 896
   image_encoder:
     img_size: 1024

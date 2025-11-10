@@ -165,7 +165,7 @@ class DetAny3DDataset(Dataset):
         todo_img = cv2.cvtColor(todo_img, cv2.COLOR_BGR2RGB)
         original_size = tuple(todo_img.shape[:-1])
 
-        depth_path = instance['depth_path']
+        depth_path = None
         
         if self.cfg.dataset.hack_img_path:
             depth_path = None
